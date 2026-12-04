@@ -147,7 +147,7 @@ READ_OUT = 1
 # grid (in seconds) used by the priority scheduler (only used with minimize-airmass)
 TIME_RESOLUTION = 10
 # spacing (in seconds) of the time grid used to decide whether an observation is observable tonight
-OBSERVABILITY_STEP = 300
+OBSERVABILITY_STEP = 60
 
 
 def _exposure_seconds(obs: Dict, method: str) -> float:
@@ -199,14 +199,35 @@ def _first_feasible_index(ok: np.ndarray, offsets: np.ndarray, duration: float, 
     return None
 
 
-def _plan_observations(candidates: List[Dict], offsets: np.ndarray, grid: Time, method: str) -> (List[Dict], List[Dict]):
+def _transitioner() -> Transitioner:
+    """ Transitioner object with the slew rate and the duration of other transitions (e.g. filter changes). """
+    slew_rate = 1*u.deg/u.second
+    return Transitioner(slew_rate,
+                        {'filter': {('h-alpha', '[OIII]', '[SII]', 'g-band', 'r-band', 'i-band', 'clear'): 0.16*u.second,
+                                    'default': 0.1*u.second}})
+
+
+def _observing_blocks(c: Dict, method: str, constraints: list = None) -> List[ObservingBlock]:
+    """ The ObservingBlocks (one per filter) of an observation. """
+    obs = c['obs']
+    priority = (obs.get('options') or {}).get('priority')
+    bpriority = float(priority) if priority else 10.
+    return [ObservingBlock.from_exposures(c['target'], bpriority,
+                                          _exposure_seconds(obs, method)*u.second,
+                                          obs['exposure_count'],
+                                          READ_OUT*u.second,
+                                          configuration={'filter': filt},
+                                          constraints=constraints)
+            for filt in obs['filters']]
+
+
+def _plan_observations(candidates: List[Dict], offsets: np.ndarray, grid: Time, method: str) -> List[Dict]:
     """ Put the observable observations in the order in which they would be observed, one after the other.
 
     At every step the observation that can be observed the soonest is taken; if several can be observed
     at that time, the method decides: 'west-to-east' takes the one with the largest hour angle (the
     westernmost target sets first), 'order-of-submission' the one that was submitted first.
-
-    Returns the plan, and the observations that no longer fit once the ones before them are observed.
+    Observations that no longer fit once the ones before them are observed are left out.
     """
     remaining = list(candidates)
     plan = []
@@ -228,28 +249,73 @@ def _plan_observations(candidates: List[Dict], offsets: np.ndarray, grid: Time, 
             pool.sort(key=lambda c: (c['obs'].get('createdAt') or datetime.datetime.min, str(c['obs']['_id'])))
 
         chosen = pool[0]
+        # no waiting for the target to become observable: it follows the previous observation right away
+        chosen['asap'] = (first == current)
         plan.append(chosen)
         remaining.remove(chosen)
         current = int(np.searchsorted(offsets, offsets[first] + chosen['duration'], side='left'))
-    return plan, remaining
+
+    if method == 'west-to-east':
+        log.debug('West to East order: ' + ', '.join(f'{c["obs"]["target"]} (HA {c["hour_angle"]:.2f} h)'
+                                                      for c in plan))
+    return plan
 
 
-def _log_plan(plan: List[Dict], not_fitting: List[Dict], grid: Time, method: str):
-    """ Log the planned order of observations. """
-    if not plan:
-        return
-    tab = Table([list(range(1, len(plan) + 1)),
-                 [str(c['obs']['target']) for c in plan],
-                 [c['obs']['RA'] for c in plan],
-                 [c['obs']['Dec'] for c in plan],
-                 [grid[c['start']].iso[:19] for c in plan],
-                 [round(c['duration']/60, 1) for c in plan],
-                 [round(c['hour_angle'], 2) for c in plan]],
-                names=('#', 'target', 'RA', 'Dec', 'start (UTC)', 'duration (min)', 'hour angle (h)'))
-    log.info(f'Schedule ({method}):\n' + '\n'.join(tab.pformat(max_lines=-1, max_width=-1)))
-    if not_fitting:
-        log.info(f'{len(not_fitting)} more observation(s) do not fit into tonight\'s schedule after these: ' +
-                 ', '.join(str(c['obs']['target']) for c in not_fitting))
+def _schedule_in_order(plan: List[Dict], grid: Time, method: str, window_start: Time, sunrise: Time) -> Schedule:
+    """ Lay out the planned observations one after the other, per filter, as an astroplan Schedule
+    (including the transitions: slews and filter changes). An observation starts as soon as the previous one is
+    finished, unless it has to wait for its target to become observable.
+    """
+    final_schedule = Schedule(window_start, sunrise)
+    transitioner = _transitioner()
+    previous = None
+    previous_end = window_start
+    for c in plan:
+        start = previous_end if c['asap'] else grid[c['start']]
+        for block in _observing_blocks(c, method):
+            current = max(start, previous_end)
+            trans = transitioner(previous, block, current, seo) if previous is not None else None
+            if trans is not None:
+                if current + trans.duration + block.duration > sunrise:
+                    return final_schedule
+                final_schedule.insert_slot(trans.start_time, trans)
+                current = current + trans.duration
+            elif current + block.duration > sunrise:
+                return final_schedule
+            final_schedule.insert_slot(current, block)
+            previous = block
+            previous_end = current + block.duration
+    return final_schedule
+
+
+def _first_scheduled(final_schedule: Schedule, candidates: List[Dict], unobservable: List[tuple],
+                     method: str) -> (Dict, float):
+    """ Log the schedule, and return the first scheduled observation together with the time to wait for it.
+    Observations that are not in the schedule are appended to `unobservable`.
+    """
+    if final_schedule is None or not final_schedule.observing_blocks:
+        tab = None
+        scheduled_ids = set()
+    else:
+        tab = to_table(final_schedule, show_transitions=True)
+        log.info(f'Schedule ({method}):\n' + '\n'.join(tab.pformat(max_lines=-1, max_width=-1)))
+
+        # first scheduled observation (ignoring transitions)
+        tab = to_table(final_schedule, show_transitions=False)
+        # the target name of a block is "<target> <observation id>"
+        scheduled_ids = {name.split(" ")[-1] for name in tab['target']}
+
+    for c in candidates:
+        if str(c['obs']['_id']) not in scheduled_ids:
+            unobservable.append((c['obs'], 'could not be fit into tonight\'s schedule'))
+
+    if tab is None or not len(tab):
+        return None, None
+
+    idval = tab['target'][0].split(" ")[-1]
+    nextobs = next(c['obs'] for c in candidates if str(c['obs']['_id']) == idval)
+    wait = ((Time(tab['start time (UTC)'][0])-Time.now()).to(u.second)).value
+    return nextobs, wait
 
 
 def _explain_unobservable(arrays: List[np.ndarray], constraints: list, ok: np.ndarray, duration: float) -> str:
@@ -371,15 +437,11 @@ def schedule(observations: List[Dict], session: Dict, program: Dict, method: str
         candidates.append({'obs': obs, 'target': input_obs, 'ok': ok, 'start': start, 'duration': duration})
 
     if method == 'minimize-airmass':
-        nextobs, wait = _schedule_minimize_airmass(candidates, unobservable, global_constraints,
-                                                   sunrise_tomorrow, time, window_start)
+        final_schedule = _schedule_minimize_airmass(candidates, global_constraints, sunrise_tomorrow, time, window_start)
     else:
-        nextobs, wait = None, None
-        plan, not_fitting = _plan_observations(candidates, offsets, grid, method)
-        _log_plan(plan, not_fitting, grid, method)
-        if plan:
-            nextobs = plan[0]['obs']
-            wait = grid_wait + offsets[plan[0]['start']]
+        plan = _plan_observations(candidates, offsets, grid, method)
+        final_schedule = _schedule_in_order(plan, grid, method, window_start, sunrise_tomorrow)
+    nextobs, wait = _first_scheduled(final_schedule, candidates, unobservable, method)
 
     _log_unobservable(unobservable)
 
@@ -391,41 +453,21 @@ def schedule(observations: List[Dict], session: Dict, program: Dict, method: str
     return nextobs, wait
 
 
-def _schedule_minimize_airmass(candidates, unobservable, global_constraints, sunrise_tomorrow, time, window_start):
+def _schedule_minimize_airmass(candidates, global_constraints, sunrise_tomorrow, time, window_start):
     """ Place each observable observation, per filter, at the time of its lowest airmass using
-    astroplan's PriorityScheduler, and return the first one together with the time to wait for it.
-    Observations that do not fit into the schedule are appended to `unobservable`.
+    astroplan's PriorityScheduler, and return the resulting Schedule (None if there is nothing to schedule).
     """
     # the schedule starts with the first thing we can observe, never in the past
     obstime_constraint = TimeConstraint(time, sunrise_tomorrow)
     blocks = []
     for c in candidates:
-        obs = c['obs']
-        options = obs.get('options') or {}
-        priority = options.get('priority')
-        bpriority = float(priority) if priority else 10.
-
         # the scored (non-boolean) airmass constraint is what centers a block on its target's transit
-        block_constraints = ([obstime_constraint] + _observation_constraints(obs) +
+        block_constraints = ([obstime_constraint] + _observation_constraints(c['obs']) +
                              [AirmassConstraint(max=3, boolean_constraint=False)])
-
-        for filt in obs['filters']:
-            blocks.append(ObservingBlock.from_exposures(c['target'], bpriority,
-                                                        _exposure_seconds(obs, 'minimize-airmass')*u.second,
-                                                        obs['exposure_count'],
-                                                        READ_OUT*u.second,
-                                                        configuration={'filter': filt},
-                                                        constraints=block_constraints))
+        blocks += _observing_blocks(c, 'minimize-airmass', block_constraints)
 
     if not blocks:
-        return None, None
-
-    # Initialize a transitioner object with the slew rate and/or the
-    # duration of other transitions (e.g. filter changes)
-    slew_rate = 1*u.deg/u.second
-    transitioner = Transitioner(slew_rate,
-                                {'filter': {('h-alpha', '[OIII]', '[SII]', 'g-band', 'r-band', 'i-band', 'clear'): 0.16*u.second,
-                                            'default': 0.1*u.second}})
+        return None
 
     final_schedule = Schedule(window_start, sunrise_tomorrow)
 
@@ -434,30 +476,10 @@ def _schedule_minimize_airmass(candidates, unobservable, global_constraints, sun
     print("starting priority scheduler")
     prior_scheduler = PriorityScheduler(constraints=global_constraints,
                                         observer=seo,
-                                        transitioner=transitioner,
+                                        transitioner=_transitioner(),
                                         time_resolution=TIME_RESOLUTION*u.second)
     prior_scheduler(blocks, final_schedule)
-
-    tab = to_table(final_schedule, show_transitions=True)
-    log.info('Schedule (minimize-airmass):\n%s', '\n'.join(tab.pformat(max_lines=-1, max_width=-1)))
-
-    # first scheduled observation (ignoring transitions)
-    tab = to_table(final_schedule, show_transitions=False)
-
-    # the target name of a block is "<target> <observation id>"
-    scheduled_ids = {name.split(" ")[-1] for name in tab['target']}
-    for c in candidates:
-        if str(c['obs']['_id']) not in scheduled_ids:
-            unobservable.append((c['obs'], 'could not be fit into tonight\'s schedule'))
-
-    if not len(tab):
-        return None, None
-
-    idval = tab['target'][0].split(" ")[-1]
-    nextobs = next(c['obs'] for c in candidates if str(c['obs']['_id']) == idval)
-    wait = ((Time(tab['start time (UTC)'][0])-Time.now()).to(u.second)).value
-
-    return nextobs, wait
+    return final_schedule
 
 
 def execute(observation: Dict, program: Dict, telescope, db) -> bool:

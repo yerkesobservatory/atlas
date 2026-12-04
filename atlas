@@ -28,12 +28,9 @@ server_parser.add_argument('--method', choices=METHODS, default=DEFAULT_METHOD,
                            help='How the executor schedules observations: "west-to-east" observes the westernmost observable target first, '
                                 '"order-of-submission" takes observable targets in the order they were submitted, '
                                 '"minimize-airmass" schedules each observation at the time of lowest airmass (default: %(default)s).')
-server_parser.add_argument('--minimize-airmass', help='Deprecated, use --method minimize-airmass.', action='store_true')
 
 ### Parse!
 args = parser.parse_args()
-if getattr(args, 'minimize_airmass', False):
-    args.method = 'minimize-airmass'
 
 ########################################
 #  ___  ___ _ ____   _____ _ __
