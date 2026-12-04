@@ -35,7 +35,7 @@ class Executor(object):
     # default logger
     log = None
 
-    def __init__(self, minimize_airmass: bool = False):
+    def __init__(self, method: str = schedule.DEFAULT_METHOD):
         """ This creates a new queue executor.
 
         This creates a new Executor object; it does not start the executor, or load
@@ -51,7 +51,8 @@ class Executor(object):
 
         # dummy telescope variable
         self.telescope: telescope.Telescope = None
-        self.minimize_airmass = minimize_airmass
+        self.method = method
+        self.log.info(f'Scheduling method: {method}')
         
         # create connection to database; this raises a fatal
         # exception if it fails
@@ -390,9 +391,9 @@ class Executor(object):
 
             # run the scheduler and get the next observation to complete
             self.log.debug(f'Calling the {program.get("executor")} scheduler...')
-            observing_schedule = schedule.schedule(observations, session, program, self.minimize_airmass)
+            observing_schedule = schedule.schedule(observations, session, program, self.method)
             if observing_schedule is None:
-                self.log.error('Scheduler did not return a valid schedule.')
+                self.log.info('Scheduler found no observable observations. Ending this session...')
                 break
             self.log.debug('Next observation in %.2f seconds' % observing_schedule[1])
             # if the scheduler returns no observations, we are done

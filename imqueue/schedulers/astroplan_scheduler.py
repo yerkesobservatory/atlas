@@ -22,7 +22,8 @@ conf.auto_max_age = None
 import astroplan
 from astroplan.scheduling import Transitioner, SequentialScheduler, Schedule, PriorityScheduler
 #import astroplan.scheduling as scheduling, Transitioner, SequentialScheduler, Schedule, PriorityScheduler
-from astroplan.constraints import AtNightConstraint, AirmassConstraint, AltitudeConstraint, TimeConstraint
+from astroplan.constraints import (AtNightConstraint, AirmassConstraint, AltitudeConstraint, TimeConstraint,
+                                   MoonIlluminationConstraint, MoonSeparationConstraint)
 from astroplan import ObservingBlock, FixedTarget, Observer
 from astroplan.plots import plot_airmass
 from astroplan.plots import plot_parallactic
@@ -33,6 +34,7 @@ import warnings
 from astropy.utils.exceptions import ErfaWarning, AstropyWarning
 warnings.filterwarnings("ignore", category=ErfaWarning) # ignore warnings about leap seconds
 warnings.filterwarnings("ignore", category=AstropyWarning, message=".*Tried to get polar motions for times after IERS data is valid.*") # Ignore polar motion warnings
+warnings.filterwarnings("ignore", message="(?s).*Angular separation can depend on the direction of the transformation.*") # Ignore moon separation warnings
 
 from pytz import timezone
 #from astroplan.scheduling import Transitioner
@@ -133,41 +135,128 @@ def lookup(obs):
             print(e)
             return None, None
 
-def schedule(observations: List[Dict], session: Dict, program: Dict, minimize_airmass: bool = False) -> (Dict, int):
-    """ Return the next object to be imaged according to the 'general' scheduling
-    algorithm, and the time that the executor must wait before imaging this observation.
+# Scheduling methods selectable with `atlas start executor --method <name>`
+#   west-to-east        observe the westernmost observable target first (default)
+#   order-of-submission observe the earliest submitted observable target first
+#   minimize-airmass    place each observation at the time of lowest airmass
+METHODS = ('west-to-east', 'order-of-submission', 'minimize-airmass')
+DEFAULT_METHOD = 'west-to-east'
+
+# read-out time (seconds) added to every exposure
+READ_OUT = 1
+# grid (in seconds) used by the priority scheduler (only used with minimize-airmass)
+TIME_RESOLUTION = 10
+# spacing (in seconds) of the time grid used to decide whether an observation is observable tonight
+OBSERVABILITY_STEP = 300
+
+
+def _exposure_seconds(obs: Dict, method: str) -> float:
+    """ Exposure time (seconds) used to schedule an observation: at least 30 s, and
+    for the priority scheduler padded so that exposure + read-out is a multiple of its time resolution.
+    """
+    aux = max(obs['exposure_time'], 30)
+    # PriorityScheduler fails on durations that are not a multiple of its time resolution
+    if method == 'minimize-airmass':
+        aux = TIME_RESOLUTION*np.ceil((aux + READ_OUT)/TIME_RESOLUTION) - READ_OUT
+    return aux
+
+
+def _observation_constraints(obs: Dict) -> list:
+    """ Constraints specific to a single observation (on top of the global ones). """
+    options = obs.get('options') or {}
+    local_constraints = []
+
+    # if specified, restrict airmass, otherwise no airmass restriction
+    if options.get('airmass'):
+        local_constraints.append(AirmassConstraint(max=float(options['airmass'])))
+
+    # if specified, restrict maximum moon illumination, otherwise no restriction
+    if options.get('moon_illumination'):
+        local_constraints.append(MoonIlluminationConstraint(max=float(options['moon_illumination'])))
+
+    # if specified, use observations moon separation, otherwise use the default from the config
+    if options.get('moon'):
+        moon_sep = float(options['moon'])
+    else:
+        moon_sep = config.queue.moon_separation
+    local_constraints.append(MoonSeparationConstraint(min=moon_sep*u.deg))
+
+    return local_constraints
+
+
+def _first_feasible_index(ok: np.ndarray, offsets: np.ndarray, duration: float):
+    """ Index of the first grid time at which an observation lasting `duration` seconds can start and
+    stay observable until it ends (`ok` is the observability on the grid whose offsets in seconds are
+    `offsets`). Returns None if there is no such time.
+    """
+    for i in range(len(offsets)):
+        end = offsets[i] + duration
+        if end > offsets[-1]:
+            return None
+        j = np.searchsorted(offsets, end, side='right')
+        if ok[i:j].all():
+            return i
+    return None
+
+
+def _explain_unobservable(arrays: List[np.ndarray], constraints: list, ok: np.ndarray, duration: float) -> str:
+    """ Human readable reason why an observation cannot be observed tonight. """
+    never = [type(c).__name__ for c, a in zip(constraints, arrays) if not a.any()]
+    if never:
+        return 'never satisfies ' + ', '.join(never)
+    if not ok.any():
+        return 'constraints are never satisfied at the same time'
+    return f'observable only in windows shorter than the {duration/60:.0f} min needed'
+
+
+def _log_unobservable(unobservable: List[tuple]):
+    """ Log every observation that cannot be observed. """
+    if not unobservable:
+        return
+    log.warning(f'{len(unobservable)} observation(s) cannot be observed tonight:')
+    for obs, reason in unobservable:
+        log.warning(f'  {obs.get("target")} ({obs.get("_id")}): {reason}')
+
+
+def schedule(observations: List[Dict], session: Dict, program: Dict, method: str = DEFAULT_METHOD) -> (Dict, int):
+    """ Return the next object to be imaged and the time that the executor must wait
+    before imaging this observation.
+
+    Observations that cannot be observed tonight are logged and never returned.
+
     Parameters
     ----------
     observations: List[Dict]
         A list of dictionaries representing the observations to be scheduled
+    session: Dict
+        The session that the observations are executed in
     program: Dict
         The Program object containing the configuration of this observational program
+    method: str
+        How to choose among the observable observations; one of METHODS:
+        'west-to-east' (default) takes the observable target furthest to the west first,
+        'order-of-submission' takes the earliest submitted observable target first,
+        'minimize-airmass' places each observation at the time of lowest airmass.
     Returns
     -------
     obs: Dict
-        The next observation to be executed
+        The next observation to be executed, or None if nothing can be observed
     wait: int
          The time (in seconds) to wait before imaging this observation.
     Authors: apagul
     """
+    if method not in METHODS:
+        raise ValueError(f'Unknown scheduling method "{method}". Choose one of: {", ".join(METHODS)}')
+    log.info(f'Scheduling {len(observations)} observation(s) using the "{method}" method')
+
     f = open('/scripts/queue/atlas/imqueue/schedulers/log_scheduler.txt', 'w')
     ############## Set up observatory ###############
-
-#    longitude = 237.49604 * u.deg
-#    latitude = 38.288709 * u.deg
-#    elevation = 63.924 * u.m
-#    location = EarthLocation.from_geodetic(longitude, latitude, elevation)
-
-#    seo = Observer(name='Stone Edge Observatory',
-#                location=location,
-#                timezone=timezone('US/Pacific'),
-#                description="Stone Edge Observatory in Sonoma, California")
 
     # create the list of constraints that all targets must satisfy
     time = Time.now()
     sunset_tonight = seo.sun_set_time(time, which='nearest')
     sunrise_tomorrow = seo.sun_rise_time(time, which=u'next')
-    
+
     if sunrise_tomorrow < sunset_tonight:
         # Correct if next sunset is <12hrs away
         sunset_tonight = seo.sun_set_time(time, which='previous')
@@ -175,144 +264,162 @@ def schedule(observations: List[Dict], session: Dict, program: Dict, minimize_ai
     log.debug(f"Current time: {time.iso}, Sunset tonight: {sunset_tonight.iso}, Sunrise tomorrow: {sunrise_tomorrow.iso}")
 
     global_constraints = [AltitudeConstraint(30*u.deg),
-                        AtNightConstraint.twilight_astronomical(),
-                        TimeConstraint(sunset_tonight, sunrise_tomorrow)]
+                          AtNightConstraint.twilight_astronomical(),
+                          TimeConstraint(sunset_tonight, sunrise_tomorrow)]
 
-    # Define the read-out time, exposure duration and number of exposures
-    read_out = 1
-    # grid (in seconds) used by the priority scheduler (only used with --minimize-airmass)
-    time_resolution = 10
-    blocks = []
+    # the schedule window starts now (or at sunset, if that is later)
+    window_start = max(sunset_tonight, time)
+    span = (sunrise_tomorrow - window_start).to(u.second).value
+    if span > 0:
+        offsets = np.unique(np.append(np.arange(0, span, OBSERVABILITY_STEP), span))
+    else:
+        offsets = np.array([])
+    grid = window_start + offsets*u.second
+    # seconds from now to the start of the grid
+    grid_wait = max((window_start - time).to(u.second).value, 0)
 
-    night = TimeConstraint(sunset_tonight, sunrise_tomorrow)
-    obstime_constraint = TimeConstraint(time, sunrise_tomorrow)
-    # Create ObservingBlocks for each filter and target with our time
-    # constraint, and durations determined by the exposures needed
-    for j,obs in enumerate(observations):
+    # For each observation find out whether, and from when on, it can be observed tonight
+    unobservable = []  # (observation, reason)
+    candidates = []
+    for obs in observations:
 
         input_obs = lookup(obs)
-        ra = input_obs.ra.to_string(unit=u.hour, sep=':')
-        dec = input_obs.dec.to_string(unit=u.degree,sep=':')
-        obs['RA'] = ra
-        obs['Dec'] = dec
-        #print input_obs, obs['exposure_time']*u.second, obs['exposure_count'],read_out*u.second
-        if not ra or not dec:
-            print(f'Unable to compute RA/Dec for {observation.get("target")}.')
+        if not isinstance(input_obs, FixedTarget):
+            print(f'Unable to compute RA/Dec for {obs.get("target")}.')
+            unobservable.append((obs, 'unable to compute RA/Dec'))
             if database.Database.is_connected:
-                database.Database.observations.update_one({'_id': observation['_id']},
-                                                          {'$set':{'error': 'lookup'}})
+                database.Database.observations.update_one({'_id': obs['_id']},
+                                                          {'$set': {'error': 'lookup'}})
             continue
 
+        ra = input_obs.ra.to_string(unit=u.hour, sep=':')
+        dec = input_obs.dec.to_string(unit=u.degree, sep=':')
+        obs['RA'] = ra
+        obs['Dec'] = dec
+
         if database.Database.is_connected:
-            database.Database.observations.update_one({'_id': observation['_id']},
-                                                      {'$set':{'RA': ra, 'DEC': dec}})
+            database.Database.observations.update_one({'_id': obs['_id']},
+                                                      {'$set': {'RA': ra, 'DEC': dec}})
+
+        constraints = global_constraints + _observation_constraints(obs)
+        duration = float(len(obs['filters'])*obs['exposure_count']*(_exposure_seconds(obs, method) + READ_OUT))
+
+        if len(offsets) == 0:
+            unobservable.append((obs, 'the night is over'))
+            continue
+
+        arrays = [np.atleast_2d(c(seo, input_obs, times=grid))[0] for c in constraints]
+        ok = np.logical_and.reduce(arrays)
+        start = _first_feasible_index(ok, offsets, duration)
+        if start is None:
+            unobservable.append((obs, _explain_unobservable(arrays, constraints, ok, duration)))
+            continue
+
+        candidates.append({'obs': obs, 'target': input_obs, 'start': start, 'duration': duration})
+
+    if method == 'minimize-airmass':
+        nextobs, wait = _schedule_minimize_airmass(candidates, unobservable, global_constraints,
+                                                   sunrise_tomorrow, time, window_start)
+    else:
+        nextobs, wait = None, None
+        if candidates:
+            # observe what can be observed the soonest; if several targets are observable
+            # at that time, the method decides
+            first = min(c['start'] for c in candidates)
+            pool = [c for c in candidates if c['start'] == first]
+            if method == 'west-to-east':
+                # the hour angle grows towards the west: the westernmost target sets first
+                t0 = grid[first]
+                for c in pool:
+                    c['hour_angle'] = seo.target_hour_angle(t0, c['target']).wrap_at(12*u.hourangle).hour
+                pool.sort(key=lambda c: -c['hour_angle'])
+                log.debug('West to East order: ' + ', '.join(f'{c["obs"]["target"]} (HA {c["hour_angle"]:.2f} h)'
+                                                              for c in pool))
+            else:  # order-of-submission
+                pool.sort(key=lambda c: (c['obs'].get('createdAt') or datetime.datetime.min,
+                                         str(c['obs']['_id'])))
+                log.debug('Submission order: ' + ', '.join(str(c['obs']['target']) for c in pool))
+            nextobs = pool[0]['obs']
+            wait = grid_wait + offsets[first]
+
+    _log_unobservable(unobservable)
+
+    if nextobs is None:
+        log.info('No observable observations left.')
+        return None
+
+    log.debug(f'Next observation: {nextobs["target"]} in {wait:.0f} s')
+    return nextobs, wait
 
 
+def _schedule_minimize_airmass(candidates, unobservable, global_constraints, sunrise_tomorrow, time, window_start):
+    """ Place each observable observation, per filter, at the time of its lowest airmass using
+    astroplan's PriorityScheduler, and return the first one together with the time to wait for it.
+    Observations that do not fit into the schedule are appended to `unobservable`.
+    """
+    # the schedule starts with the first thing we can observe, never in the past
+    obstime_constraint = TimeConstraint(time, sunrise_tomorrow)
+    blocks = []
+    for c in candidates:
+        obs = c['obs']
+        options = obs.get('options') or {}
+        priority = options.get('priority')
+        bpriority = float(priority) if priority else 10.
 
-        for i,filt in enumerate(obs['filters']):
-            #print filt
-            #print obs['exposure_count'] * (obs['exposure_time']*u.second + read_out*u.second)
-            if len(obs['options']['priority']):
-                bpriority = float(obs['options']['priority'])
-            else:
-                bpriority = 10.
+        # the scored (non-boolean) airmass constraint is what centers a block on its target's transit
+        block_constraints = ([obstime_constraint] + _observation_constraints(obs) +
+                             [AirmassConstraint(max=3, boolean_constraint=False)])
 
-            if obs['exposure_time']<30:
-                aux = 30
-            else:
-                aux = obs['exposure_time']
+        for filt in obs['filters']:
+            blocks.append(ObservingBlock.from_exposures(c['target'], bpriority,
+                                                        _exposure_seconds(obs, 'minimize-airmass')*u.second,
+                                                        obs['exposure_count'],
+                                                        READ_OUT*u.second,
+                                                        configuration={'filter': filt},
+                                                        constraints=block_constraints))
 
-            # PriorityScheduler fails on durations that are not a multiple of its time resolution
-            if minimize_airmass:
-                aux = time_resolution*np.ceil((aux + read_out)/time_resolution) - read_out
-            
-            # list to store local constraints
-            local_constraints = []
-
-            observation=obs
-            # if specified, restrict airmass, otherwise no airmass restriction
-            if observation['options'].get('airmass'):
-                local_constraints.append(constraints.AirmassConstraint(max=float(observation['options'].get('airmass')),
-                                                                       boolean_constraint=False))
-
-            # if specified, restrict maximum moon illumination, otherwise no restriction
-            if observation['options'].get('moon_illumination'):
-                local_constraints.append(constraints.MoonIlluminationConstraint(
-                    max=float(observation['options'].get('moon_illumination'))))
-
-            # if specified, use observations moon separation, otherwise use 2 degrees
-            if observation['options'].get('moon'):
-                moon_sep = float(observation['options'].get('moon'))
-            else:
-                moon_sep = config.queue.moon_separation
-
-            
-            local_constraints.append(
-                astroplan.MoonSeparationConstraint(min=moon_sep*u.deg))
-
-            # the scored (non-boolean) airmass constraint is what centers a block on its target's transit
-            block_constraints = [obstime_constraint]
-            if minimize_airmass:
-                block_constraints.append(AirmassConstraint(max=3, boolean_constraint=False))
-                
-            b = ObservingBlock.from_exposures(input_obs,bpriority,
-                                            aux*u.second,
-                                            obs['exposure_count'],
-                                            read_out*u.second,
-                                            configuration = {'filter': filt},
-                                            constraints = block_constraints)
-            blocks.append(b)
-
+    if not blocks:
+        return None, None
 
     # Initialize a transitioner object with the slew rate and/or the
     # duration of other transitions (e.g. filter changes)
     slew_rate = 1*u.deg/u.second
     transitioner = Transitioner(slew_rate,
-                                {'filter':{('h-alpha','[OIII]','[SII]','g-band','r-band','i-band','clear'): 0.16*u.second,
+                                {'filter': {('h-alpha', '[OIII]', '[SII]', 'g-band', 'r-band', 'i-band', 'clear'): 0.16*u.second,
                                             'default': 0.1*u.second}})
 
+    final_schedule = Schedule(window_start, sunrise_tomorrow)
 
-    # the schedule window starts now (or at sunset, if that is later)
-    final_schedule = Schedule(max(sunset_tonight, time), sunrise_tomorrow)
-
-    if minimize_airmass:
-        # priority scheduler: each block is placed at the time that maximizes its airmass score,
-        # i.e. centered on the target's transit
-        print("starting priority scheduler")
-        prior_scheduler = PriorityScheduler(constraints = global_constraints,
-                                            observer = seo,
-                                            transitioner = transitioner,
-                                            time_resolution = time_resolution*u.second)
-        prior_scheduler(blocks, final_schedule)
-    else:
-        # sequential scheduler: each block is placed at the earliest time its constraints allow
-        print("starting sequential scheduler")
-        seq_scheduler = SequentialScheduler(constraints = global_constraints,
-                                            observer = seo,
-                                            transitioner = transitioner,
-                                            gap_time = 60*u.second) # time before first observation
-        seq_scheduler(blocks, final_schedule)
+    # priority scheduler: each block is placed at the time that maximizes its airmass score,
+    # i.e. centered on the target's transit
+    print("starting priority scheduler")
+    prior_scheduler = PriorityScheduler(constraints=global_constraints,
+                                        observer=seo,
+                                        transitioner=transitioner,
+                                        time_resolution=TIME_RESOLUTION*u.second)
+    prior_scheduler(blocks, final_schedule)
 
     tab = to_table(final_schedule, show_transitions=True)
-    
     log.debug('Schedule table:\n%s', '\n'.join(tab.pformat(max_lines=-1, max_width=-1)))
+
+    # first scheduled observation (ignoring transitions)
+    tab = to_table(final_schedule, show_transitions=False)
+
+    # the target name of a block is "<target> <observation id>"
+    scheduled_ids = {name.split(" ")[-1] for name in tab['target']}
+    for c in candidates:
+        if str(c['obs']['_id']) not in scheduled_ids:
+            unobservable.append((c['obs'], 'could not be fit into tonight\'s schedule'))
+
+    if not len(tab):
+        return None, None
+
     idval = tab['target'][0].split(" ")[-1]
-
-    #if database.Database.is_connected:
-
-    #nextobs = database.Database.observations.find({'_id': idval})
-    for obs in observations:
-        if obs['_id']==idval:
-            nextobs = obs
-        else:
-            continue
-        #nextobs_index = observations['_id'].index(idval)
-        #nextobs = observations[nextobs_index]
-    # log.debug(f"Next observation: {nextobs}")
-
+    nextobs = next(c['obs'] for c in candidates if str(c['obs']['_id']) == idval)
     wait = ((Time(tab['start time (UTC)'][0])-Time.now()).to(u.second)).value
 
     return nextobs, wait
+
 
 def execute(observation: Dict, program: Dict, telescope, db) -> bool:
     """ Observe the request observation and save the data according to the parameters of the program.

@@ -5,8 +5,12 @@ import imqueue.schedulers.astroplan_scheduler as general
 #import imqueue.schedulers.basic_general_old as general
 from typing import List, Dict
 
+# available scheduling methods (see astroplan_scheduler.schedule)
+METHODS = general.METHODS
+DEFAULT_METHOD = general.DEFAULT_METHOD
 
-def schedule(observations: List[Dict], session: Dict, program: Dict, minimize_airmass: bool = False) -> (Dict, int):
+
+def schedule(observations: List[Dict], session: Dict, program: Dict, method: str = DEFAULT_METHOD) -> (Dict, int):
     """ Call the requested scheduler and return the next requested observation.
 
     This function is responsible for finding the correct scheduler to use
@@ -20,6 +24,8 @@ def schedule(observations: List[Dict], session: Dict, program: Dict, minimize_ai
         The observations to be observed as part of this program
     program: Program
         The Program object containing parameters for the observing program
+    method: str
+        The scheduling method, one of METHODS
 
     Returns
     -------
@@ -31,11 +37,11 @@ def schedule(observations: List[Dict], session: Dict, program: Dict, minimize_ai
 
     # the normal scheduler
     # if program.get('executor') == 'general':
-    #     return general.schedule(observations, session, program, minimize_airmass)
+    #     return general.schedule(observations, session, program, method)
 
     # asteroids
     # elif program.get('executor') == 'asteroid':
-    #     return asteroid.schedule(observations, program, minimize_airmass)
+    #     return asteroid.schedule(observations, program, method)
 
     # try and load the scheduler dynamically
     # else:
@@ -47,12 +53,12 @@ def schedule(observations: List[Dict], session: Dict, program: Dict, minimize_ai
         # temporary commented
         #if 'schedule' in dir(scheduler) and 'execute' in dir(scheduler):
         #    return scheduler.schedule(observations, session, program)
-        return general.schedule(observations, session, program, minimize_airmass)
+        return general.schedule(observations, session, program, method)
         # if the above does not work, use general scheduler
     except Exception as e:
         imqueue.Executor.log.warning('Unable to load desired scheduler. Using "general" scheduler...')
         imqueue.Executor.log.debug(e)
-        return general.schedule(observations, session, program, minimize_airmass)
+        return general.schedule(observations, session, program, method)
         #return scheduler.general.schedule(observations, session, program)
 
 

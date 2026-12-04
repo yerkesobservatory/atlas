@@ -8,6 +8,7 @@ import importlib
 import websockets
 import telescope
 import imqueue
+from imqueue.schedule import METHODS, DEFAULT_METHOD
 import modules.status as status
 import modules.resource as resource
 import logging
@@ -23,10 +24,16 @@ subparsers = parser.add_subparsers(title='subcommands', dest='subparser')
 server_parser = subparsers.add_parser('start', help="Start Atlas server components")
 server_parser.add_argument('server', nargs='+', help='The Atlas server or module to start')
 server_parser.add_argument('--no-authentication', help='Disable authentication for server components', action='store_false')
-server_parser.add_argument('--minimize-airmass', help='Schedule each observation at the time of lowest airmass (using priority scheduler).', action='store_true')
+server_parser.add_argument('--method', choices=METHODS, default=DEFAULT_METHOD,
+                           help='How the executor schedules observations: "west-to-east" observes the westernmost observable target first, '
+                                '"order-of-submission" takes observable targets in the order they were submitted, '
+                                '"minimize-airmass" schedules each observation at the time of lowest airmass (default: %(default)s).')
+server_parser.add_argument('--minimize-airmass', help='Deprecated, use --method minimize-airmass.', action='store_true')
 
 ### Parse!
 args = parser.parse_args()
+if getattr(args, 'minimize_airmass', False):
+    args.method = 'minimize-airmass'
 
 ########################################
 #  ___  ___ _ ____   _____ _ __
@@ -45,7 +52,7 @@ if args.subparser == 'start':
         args.server.remove('telescope')
     # start the queue executor
     if 'executor' in args.server:
-        p = multiprocessing.Process(target=imqueue.Executor, kwargs={'minimize_airmass': args.minimize_airmass})
+        p = multiprocessing.Process(target=imqueue.Executor, kwargs={'method': args.method})
         p.start()
         args.server.remove('executor')
     if 'status' in args.server:
