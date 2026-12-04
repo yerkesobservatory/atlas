@@ -141,8 +141,7 @@ class Executor(object):
         # self.log.info('Starting calibration routines...')
         # self.calibrate()
 
-        # wait until the weather is good to observe
-        self.telescope.wait_until_good()
+        # the weather is checked in execute_session, after the schedule has been made
 
         # we take a 5 minute dark so that observations that don't have darks can
         # still find a dark to use for processing
@@ -409,10 +408,21 @@ class Executor(object):
                 skipped_ids.add(observing_schedule[0]['_id'])
                 continue
 
+            # the schedule is made first; if the weather is bad we sleep until it clears instead,
+            # and then schedule again, since the schedule is out of date after sleeping
+            if not self.telescope.weather_ok():
+                self.log.info('Weather is bad. Sleeping until it is good, then rescheduling...')
+                self.telescope.wait_until_good()
+                continue
+
             self.telescope.wait(wait_time)
-            
-            # make sure that the weather is still good
-            self.telescope.wait_until_good()
+
+            # make sure that the weather is still good; if not, sleep and reschedule
+            if not self.telescope.weather_ok():
+                self.log.info('Weather turned bad while waiting for the scheduled time. '
+                              'Sleeping until it is good, then rescheduling...')
+                self.telescope.wait_until_good()
+                continue
 
             # we execute
             try:

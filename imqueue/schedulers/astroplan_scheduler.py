@@ -184,12 +184,12 @@ def _observation_constraints(obs: Dict) -> list:
     return local_constraints
 
 
-def _first_feasible_index(ok: np.ndarray, offsets: np.ndarray, duration: float):
-    """ Index of the first grid time at which an observation lasting `duration` seconds can start and
-    stay observable until it ends (`ok` is the observability on the grid whose offsets in seconds are
-    `offsets`). Returns None if there is no such time.
+def _first_feasible_index(ok: np.ndarray, offsets: np.ndarray, duration: float, first: int = 0):
+    """ Index of the first grid time (at or after index `first`) at which an observation lasting `duration`
+    seconds can start and stay observable until it ends (`ok` is the observability on the grid whose
+    offsets in seconds are `offsets`). Returns None if there is no such time.
     """
-    for i in range(len(offsets)):
+    for i in range(first, len(offsets)):
         end = offsets[i] + duration
         if end > offsets[-1]:
             return None
@@ -197,6 +197,59 @@ def _first_feasible_index(ok: np.ndarray, offsets: np.ndarray, duration: float):
         if ok[i:j].all():
             return i
     return None
+
+
+def _plan_observations(candidates: List[Dict], offsets: np.ndarray, grid: Time, method: str) -> (List[Dict], List[Dict]):
+    """ Put the observable observations in the order in which they would be observed, one after the other.
+
+    At every step the observation that can be observed the soonest is taken; if several can be observed
+    at that time, the method decides: 'west-to-east' takes the one with the largest hour angle (the
+    westernmost target sets first), 'order-of-submission' the one that was submitted first.
+
+    Returns the plan, and the observations that no longer fit once the ones before them are observed.
+    """
+    remaining = list(candidates)
+    plan = []
+    current = 0
+    while remaining and current < len(offsets):
+        for c in remaining:
+            c['start'] = _first_feasible_index(c['ok'], offsets, c['duration'], current)
+        remaining = [c for c in remaining if c['start'] is not None]
+        if not remaining:
+            break
+
+        first = min(c['start'] for c in remaining)
+        pool = [c for c in remaining if c['start'] == first]
+        for c in pool:
+            c['hour_angle'] = seo.target_hour_angle(grid[first], c['target']).wrap_at(12*u.hourangle).hour
+        if method == 'west-to-east':
+            pool.sort(key=lambda c: -c['hour_angle'])
+        else:  # order-of-submission
+            pool.sort(key=lambda c: (c['obs'].get('createdAt') or datetime.datetime.min, str(c['obs']['_id'])))
+
+        chosen = pool[0]
+        plan.append(chosen)
+        remaining.remove(chosen)
+        current = int(np.searchsorted(offsets, offsets[first] + chosen['duration'], side='left'))
+    return plan, remaining
+
+
+def _log_plan(plan: List[Dict], not_fitting: List[Dict], grid: Time, method: str):
+    """ Log the planned order of observations. """
+    if not plan:
+        return
+    tab = Table([list(range(1, len(plan) + 1)),
+                 [str(c['obs']['target']) for c in plan],
+                 [c['obs']['RA'] for c in plan],
+                 [c['obs']['Dec'] for c in plan],
+                 [grid[c['start']].iso[:19] for c in plan],
+                 [round(c['duration']/60, 1) for c in plan],
+                 [round(c['hour_angle'], 2) for c in plan]],
+                names=('#', 'target', 'RA', 'Dec', 'start (UTC)', 'duration (min)', 'hour angle (h)'))
+    log.info(f'Schedule ({method}):\n' + '\n'.join(tab.pformat(max_lines=-1, max_width=-1)))
+    if not_fitting:
+        log.info(f'{len(not_fitting)} more observation(s) do not fit into tonight\'s schedule after these: ' +
+                 ', '.join(str(c['obs']['target']) for c in not_fitting))
 
 
 def _explain_unobservable(arrays: List[np.ndarray], constraints: list, ok: np.ndarray, duration: float) -> str:
@@ -315,32 +368,18 @@ def schedule(observations: List[Dict], session: Dict, program: Dict, method: str
             unobservable.append((obs, _explain_unobservable(arrays, constraints, ok, duration)))
             continue
 
-        candidates.append({'obs': obs, 'target': input_obs, 'start': start, 'duration': duration})
+        candidates.append({'obs': obs, 'target': input_obs, 'ok': ok, 'start': start, 'duration': duration})
 
     if method == 'minimize-airmass':
         nextobs, wait = _schedule_minimize_airmass(candidates, unobservable, global_constraints,
                                                    sunrise_tomorrow, time, window_start)
     else:
         nextobs, wait = None, None
-        if candidates:
-            # observe what can be observed the soonest; if several targets are observable
-            # at that time, the method decides
-            first = min(c['start'] for c in candidates)
-            pool = [c for c in candidates if c['start'] == first]
-            if method == 'west-to-east':
-                # the hour angle grows towards the west: the westernmost target sets first
-                t0 = grid[first]
-                for c in pool:
-                    c['hour_angle'] = seo.target_hour_angle(t0, c['target']).wrap_at(12*u.hourangle).hour
-                pool.sort(key=lambda c: -c['hour_angle'])
-                log.debug('West to East order: ' + ', '.join(f'{c["obs"]["target"]} (HA {c["hour_angle"]:.2f} h)'
-                                                              for c in pool))
-            else:  # order-of-submission
-                pool.sort(key=lambda c: (c['obs'].get('createdAt') or datetime.datetime.min,
-                                         str(c['obs']['_id'])))
-                log.debug('Submission order: ' + ', '.join(str(c['obs']['target']) for c in pool))
-            nextobs = pool[0]['obs']
-            wait = grid_wait + offsets[first]
+        plan, not_fitting = _plan_observations(candidates, offsets, grid, method)
+        _log_plan(plan, not_fitting, grid, method)
+        if plan:
+            nextobs = plan[0]['obs']
+            wait = grid_wait + offsets[plan[0]['start']]
 
     _log_unobservable(unobservable)
 
@@ -348,7 +387,7 @@ def schedule(observations: List[Dict], session: Dict, program: Dict, method: str
         log.info('No observable observations left.')
         return None
 
-    log.debug(f'Next observation: {nextobs["target"]} in {wait:.0f} s')
+    log.info(f'Next observation: {nextobs["target"]} in {wait:.0f} s')
     return nextobs, wait
 
 
@@ -400,7 +439,7 @@ def _schedule_minimize_airmass(candidates, unobservable, global_constraints, sun
     prior_scheduler(blocks, final_schedule)
 
     tab = to_table(final_schedule, show_transitions=True)
-    log.debug('Schedule table:\n%s', '\n'.join(tab.pformat(max_lines=-1, max_width=-1)))
+    log.info('Schedule (minimize-airmass):\n%s', '\n'.join(tab.pformat(max_lines=-1, max_width=-1)))
 
     # first scheduled observation (ignoring transitions)
     tab = to_table(final_schedule, show_transitions=False)
